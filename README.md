@@ -1,6 +1,5 @@
 # Taskbar Monitor
-<img width="1900" height="895" alt="Снимок экрана 2026-12-11 220120" src="https://github.com/user-attachments/assets/0b7c0ace-779b-4517-a17f-65f1372b9b69" />
-
+<img width="742" height="49" alt="Снимок экрана 2026-12-11 214655" src="https://github.com/user-attachments/assets/2c6c744a-00d3-41b5-9c63-5231820dadb5" />
 [English](#english) | [Русский](#русский)
 
 ---
