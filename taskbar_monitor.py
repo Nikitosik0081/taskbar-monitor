@@ -1,12 +1,17 @@
-"""Taskbar monitor for Windows: CPU/GPU load+temp (with spinning fans), RAM load.
+"""Taskbar monitor for Windows: CPU/GPU load+temp (animated icons), RAM load.
 
 Install deps:   python -m pip install psutil nvidia-ml-py HardwareMonitor
 Run:            python taskbar_monitor.py
 Autostart on:   python taskbar_monitor.py --install     (asks for admin once)
 Autostart off:  python taskbar_monitor.py --uninstall
 
+CPU / GPU / RAM are animated icons (chip, graphics card, memory stick),
+temperature has a thermometer.
 Right click on the bar = menu: Закрепить / Настройки / Выход.
-Settings: size, transparency, background color, values color.
+Settings: size, transparency, background, digits color, letters color,
+color of each icon (CPU / GPU / RAM) separately.
+Buttons on the bar: reboot (↻) and shutdown (⏻), their colors are adjustable.
+Temperature turns red at the critical value and beeps (not for load).
 """
 import ctypes
 import ctypes.wintypes
@@ -18,9 +23,14 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import colorchooser
+from tkinter import colorchooser, messagebox
 
 import psutil
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 TASK = "TaskbarMonitor"
 APPDATA = os.environ.get("APPDATA", ".")
@@ -29,7 +39,11 @@ LOG = os.path.join(APPDATA, "taskbar_monitor.log")
 GRAY = "#8a8a8a"
 GREEN, YELLOW, RED = "#4ade80", "#facc15", "#f87171"
 GROUPS = (("CPU", "#7dcfff", True), ("GPU", "#c4a7ff", True), ("RAM", "#9aa5b1", False))
-DEFAULTS = {"size": 10, "alpha": 0.9, "bg": "#161616", "color": ""}
+KINDS = {"CPU": "chip", "GPU": "card", "RAM": "ram"}
+DEFAULTS = {"size": 10, "alpha": 0.9, "bg": "#161616", "color": "",
+            "letters": "", "confirm": True, "crit_cpu": 85, "crit_gpu": 83,
+            "sound": True, "btn_reboot": "#facc15", "btn_off": "#f87171",
+            "icon_cpu": "", "icon_gpu": "", "icon_ram": ""}
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -150,29 +164,149 @@ def level_color(v, warn, crit):
     return RED if v >= crit else YELLOW if v >= warn else GREEN
 
 
-# ---------- spinning fan icon ----------
-class Fan:
-    def __init__(self, parent, size, color, bg):
-        self.s = size
-        self.cv = tk.Canvas(parent, width=size, height=size, bg=bg,
+# ---------- icons: chip, graphics card, thermometer ----------
+def mix(c1, c2, t):
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+STIP = ("gray12", "gray25", "gray50", "gray75")
+
+
+class Icon:
+    """Animated CPU chip / graphics card / RAM stick drawn on a canvas.
+
+    chip: a light runs around the pins, the core fills up with load.
+    card: the fan inside the card spins faster with load.
+    ram:  the memory chips light up one after another, faster with load.
+    """
+    def __init__(self, parent, kind, sz, color, bg):
+        self.kind, self.color, self.phase = kind, color, 0.0
+        self.hi, self.mid = mix(color, "#ffffff", 0.85), mix(color, "#ffffff", 0.45)
+        k = self.k = sz * 2.2 / 28
+        self.lw = max(1, round(k * 1.6))
+        ox, w = {"chip": (14, 28), "card": (21, 38), "ram": (18, 36)}[kind]
+        self.cv = tk.Canvas(parent, width=(w + 2) * k, height=30 * k, bg=bg,
                             highlightthickness=0)
-        self.cv.pack(side="left", padx=(0, 4))
-        self.blades = [self.cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color,
+        self.cv.pack(side="left", padx=(sz + 2, 4))
+        self.X = lambda x: (x + ox + 1) * k
+        self.Y = lambda y: (y + 15) * k
+        getattr(self, "_" + kind)(bg)
+
+    def _line(self, x1, y1, x2, y2):
+        return self.cv.create_line(self.X(x1), self.Y(y1), self.X(x2), self.Y(y2),
+                                   fill=self.color, width=self.lw, capstyle="round")
+
+    def _rect(self, x1, y1, x2, y2, **kw):
+        return self.cv.create_rectangle(self.X(x1), self.Y(y1), self.X(x2),
+                                        self.Y(y2), outline=self.color,
+                                        width=self.lw, **kw)
+
+    def _oval(self, r, **kw):
+        return self.cv.create_oval(self.X(-r), self.Y(-r), self.X(r), self.Y(r), **kw)
+
+    # --- shapes ---
+    def _chip(self, bg):
+        self._rect(-10, -10, 10, 10)
+        self.core = self._rect(-5, -5, 5, 5, fill=self.color, stipple="gray12")
+        pts = ([(p, -14, p, -10) for p in (-6, 0, 6)]
+               + [(10, p, 14, p) for p in (-6, 0, 6)]
+               + [(p, 14, p, 10) for p in (6, 0, -6)]
+               + [(-10, p, -14, p) for p in (6, 0, -6)])
+        self.pins = [self._line(*a) for a in pts]
+
+    def _card(self, bg):
+        self._rect(-16, -9, 16, 9)
+        self._oval(6.5, outline=self.color, width=self.lw)
+        self.blades = [self.cv.create_polygon(0, 0, 0, 0, 0, 0, fill=self.color,
                                               outline="", smooth=True)
                        for _ in range(3)]
-        c, hub = size / 2, size * 0.12
-        self.cv.create_oval(c - hub, c - hub, c + hub, c + hub, fill=bg, outline="")
-        self.draw(0)
+        self._oval(1.3, fill=bg, outline="")
+        for p in (-14, -10, -6, -2):
+            self._line(p, 9, p, 13)
+        self._line(-20, -10, -20, 9)
 
-    def draw(self, ang):
-        c = self.s / 2
-        r = c - 1
-        for i, b in enumerate(self.blades):
-            a = math.radians(ang + i * 120)
-            pts = [c, c]
-            for da, k in ((-0.55, 0.6), (-0.2, 0.95), (0.2, 0.95), (0.55, 0.6)):
-                pts += [c + r * k * math.cos(a + da), c + r * k * math.sin(a + da)]
-            self.cv.coords(b, *pts)
+    def _ram(self, bg):
+        self._rect(-17, -7, 17, 7)
+        self.chips = [self._rect(x, -4, x + 6, 4, fill=self.color, stipple="gray12")
+                      for x in (-14, -6, 2, 10)]
+        for x in range(-14, 15, 4):
+            self._line(x, 7, x, 11)
+
+    # --- animation (called every 40 ms) ---
+    def tick(self, load):
+        load = load or 0
+        cv = self.cv
+        if self.kind == "card":
+            self.phase = (self.phase + 4 + load * 0.35) % 360
+            cx, cy, r = self.X(0), self.Y(0), 5.5 * self.k
+            for i, b in enumerate(self.blades):
+                a = math.radians(self.phase + i * 120)
+                pts = [cx, cy]
+                for da, kk in ((-0.55, 0.6), (-0.2, 0.95), (0.2, 0.95), (0.55, 0.6)):
+                    pts += [cx + r * kk * math.cos(a + da),
+                            cy + r * kk * math.sin(a + da)]
+                cv.coords(b, *pts)
+        elif self.kind == "chip":
+            self.phase += 0.1 + load * 0.006
+            n = len(self.pins)
+            head = int(self.phase) % n
+            for i, pin in enumerate(self.pins):
+                d = (head - i) % n
+                cv.itemconfig(pin, fill=self.hi if d == 0 else
+                              self.mid if d == 1 else self.color)
+            cv.itemconfig(self.core, stipple=STIP[min(3, int(load // 25))])
+        else:
+            self.phase += 0.08 + load * 0.004
+            n = len(self.chips)
+            head = int(self.phase) % n
+            for i, c in enumerate(self.chips):
+                d = (head - i) % n
+                cv.itemconfig(c, stipple="" if d == 0 else
+                              "gray50" if d == 1 else "gray12")
+
+
+class Thermo:
+    """Small thermometer; set_color() recolors it together with the digits."""
+    def __init__(self, parent, sz, bg):
+        k = sz * 0.075
+        cv = self.cv = tk.Canvas(parent, width=12 * k + 2, height=24 * k + 2,
+                                 bg=bg, highlightthickness=0)
+        cv.pack(side="left", padx=(2, 0))
+
+        def X(x):
+            return (x + 3.5) * k + 1
+
+        def Y(y):
+            return (y + 10) * k + 1
+
+        def stem(w, col):
+            return cv.create_line(X(0), Y(-6.5), X(0), Y(4.5), width=max(1, w * k),
+                                  fill=col, capstyle="round")
+
+        def bulb(r, col):
+            return cv.create_oval(X(-r), Y(8.6 - r), X(r), Y(8.6 + r),
+                                  fill=col, outline="")
+
+        self.items = [stem(5.4, GRAY), bulb(5, GRAY)]
+        stem(2.4, bg)
+        bulb(3, bg)
+        self.items.append(cv.create_line(X(0), Y(8), X(0), Y(-1),
+                                         width=max(1, 2 * k), fill=GRAY,
+                                         capstyle="round"))
+        self.items.append(bulb(2.4, GRAY))
+        for y in (-5, -1):
+            self.items.append(cv.create_line(X(5), Y(y), X(8), Y(y),
+                                             width=max(1, 1.2 * k), fill=GRAY,
+                                             capstyle="round"))
+        self.col = None
+
+    def set_color(self, col):
+        if col != self.col:
+            self.col = col
+            for i in self.items:
+                self.cv.itemconfig(i, fill=col)
 
 
 # ---------- UI ----------
@@ -184,7 +318,7 @@ class App:
             pass
         self.s = Sensors()
         self.data = {}
-        self.angle = {"CPU": 0.0, "GPU": 0.0}
+        self._last_beep = 0
         self.cfg = dict(DEFAULTS)
         self.locked = False
         self.saved = {}
@@ -216,9 +350,9 @@ class App:
         self._keep_on_top()
 
     # --- building ---
-    def _val(self, sz):
-        lb = tk.Label(self.bar, text="--", fg=GRAY, bg=self.cfg["bg"], width=5,
-                      anchor="e", font=("Segoe UI Semibold", sz))
+    def _val(self, sz, width=5, anchor="e"):
+        lb = tk.Label(self.bar, text="--", fg=GRAY, bg=self.cfg["bg"], width=width,
+                      anchor=anchor, font=("Segoe UI Semibold", sz))
         lb.pack(side="left")
         return lb
 
@@ -231,25 +365,37 @@ class App:
         r.attributes("-alpha", float(c["alpha"]))
         self.bar = tk.Frame(r, bg=bg)
         self.bar.pack()
-        self.lbl, self.fans = {}, {}
+        self.lbl, self.icons, self.thermo = {}, {}, {}
         for i, (name, color, has_temp) in enumerate(GROUPS):
             if i:
                 tk.Frame(self.bar, width=1, bg="#3a3a3a").pack(
                     side="left", fill="y", pady=5, padx=(sz + 2, 0))
-            tk.Label(self.bar, text=name, fg=color, bg=bg,
-                     font=("Segoe UI Semibold", max(sz - 1, 7))).pack(
-                side="left", padx=(sz + 2, 4))
-            if has_temp:
-                self.fans[name] = Fan(self.bar, int(sz * 1.7), color, bg)
+            lc = c["icon_" + name.lower()] or c["letters"] or color
+            self.icons[name] = Icon(self.bar, KINDS[name], sz, lc, bg)
             self.lbl[name + "l"] = self._val(sz)
             if has_temp:
-                self.lbl[name + "t"] = self._val(sz)
+                self.thermo[name] = Thermo(self.bar, sz, bg)
+                self.lbl[name + "t"] = self._val(sz, 4, "w")
+        tk.Frame(self.bar, width=1, bg="#3a3a3a").pack(
+            side="left", fill="y", pady=5, padx=(sz + 2, 0))
+        self.btns = []
+        for glyph, key, act in (("↻", "btn_reboot", "reboot"),
+                                ("⏻", "btn_off", "shutdown")):
+            col = c[key]
+            b = tk.Label(self.bar, text=glyph, fg=col, bg=bg,
+                         font=("Segoe UI Symbol", sz + 2), cursor="hand2")
+            b.pack(side="left", padx=(sz, 0))
+            b.bind("<Enter>", lambda e, w=b: w.config(fg="#ffffff"))
+            b.bind("<Leave>", lambda e, w=b, k=col: w.config(fg=k))
+            self.btns.append((b, act))
         tk.Frame(self.bar, width=8, bg=bg).pack(side="left")
         for w in [r, self.bar] + self.bar.winfo_children():
             w.bind("<Button-1>", self._start)
             w.bind("<B1-Motion>", self._drag)
             w.bind("<ButtonRelease-1>", self._save)
             w.bind("<Button-3>", self._popup)
+        for b, act in self.btns:  # buttons click instead of dragging
+            b.bind("<Button-1>", lambda e, a=act: self._power(a))
 
     def _place(self):
         r = self.root
@@ -324,6 +470,14 @@ class App:
         finally:
             self.menu.grab_release()
 
+    def _power(self, action):
+        word = "Перезагрузить" if action == "reboot" else "Выключить"
+        if self.cfg["confirm"] and not messagebox.askyesno(
+                "Подтверждение", f"{word} компьютер?", parent=self.root):
+            return
+        subprocess.run(["shutdown", "/r" if action == "reboot" else "/s",
+                        "/t", "0"])
+
     def _quit(self):
         self.root.destroy()
         os._exit(0)
@@ -353,14 +507,51 @@ class App:
         tk.Button(w, text="Цвет фона…", command=lambda: self._pick("bg")).grid(
             row=2, column=0, columnspan=2, sticky="ew", **pad)
         self.autovar = tk.BooleanVar(value=not self.cfg["color"])
-        tk.Checkbutton(w, text="Цвет значений по нагрузке (зелёный/жёлтый/красный)",
+        tk.Checkbutton(w, text="Цифры по нагрузке (зелёный/жёлтый/красный)",
                        variable=self.autovar, command=self._auto).grid(
             row=3, column=0, columnspan=2, sticky="w", **pad)
-        tk.Button(w, text="Свой цвет значений…",
+        tk.Button(w, text="Свой цвет цифр…",
                   command=lambda: self._pick("color")).grid(
             row=4, column=0, columnspan=2, sticky="ew", **pad)
+        self.letvar = tk.BooleanVar(value=not self.cfg["letters"])
+        tk.Checkbutton(w, text="Подписи CPU/GPU/RAM разных цветов",
+                       variable=self.letvar, command=self._autoletters).grid(
+            row=5, column=0, columnspan=2, sticky="w", **pad)
+        tk.Button(w, text="Свой цвет букв…",
+                  command=lambda: self._pick("letters")).grid(
+            row=6, column=0, columnspan=2, sticky="ew", **pad)
+        self.confvar = tk.BooleanVar(value=self.cfg["confirm"])
+        tk.Checkbutton(w, text="Спрашивать подтверждение (перезагрузка/выключение)",
+                       variable=self.confvar, command=self._confirm).grid(
+            row=7, column=0, columnspan=2, sticky="w", **pad)
+        slider(8, "Критич. t° CPU, °C", 60, 110, self.cfg["crit_cpu"],
+               lambda v: self._setq("crit_cpu", int(float(v))))
+        slider(9, "Критич. t° GPU, °C", 60, 100, self.cfg["crit_gpu"],
+               lambda v: self._setq("crit_gpu", int(float(v))))
+        self.sndvar = tk.BooleanVar(value=self.cfg["sound"])
+        tk.Checkbutton(w, text="Звуковой сигнал при критической температуре",
+                       variable=self.sndvar, command=self._sound).grid(
+            row=10, column=0, columnspan=2, sticky="w", **pad)
+        tk.Button(w, text="Проверить звук", command=lambda: threading.Thread(
+            target=self._beep, daemon=True).start()).grid(
+            row=11, column=0, columnspan=2, sticky="ew", **pad)
+        tk.Button(w, text="Цвет кнопки ↻…",
+                  command=lambda: self._pick("btn_reboot")).grid(
+            row=12, column=0, sticky="ew", **pad)
+        tk.Button(w, text="Цвет кнопки ⏻…",
+                  command=lambda: self._pick("btn_off")).grid(
+            row=12, column=1, sticky="ew", **pad)
+        fr = tk.Frame(w)
+        fr.grid(row=13, column=0, columnspan=2, sticky="ew", **pad)
+        for i, n in enumerate(("CPU", "GPU", "RAM")):
+            fr.columnconfigure(i, weight=1)
+            tk.Button(fr, text=f"Значок {n}…",
+                      command=lambda n=n: self._pick("icon_" + n.lower())).grid(
+                row=0, column=i, sticky="ew", padx=2)
+        tk.Button(w, text="Сбросить цвета значков", command=self._reset_icons).grid(
+            row=14, column=0, columnspan=2, sticky="ew", **pad)
         tk.Button(w, text="Сбросить всё", command=self._reset).grid(
-            row=5, column=0, columnspan=2, sticky="ew", **pad)
+            row=15, column=0, columnspan=2, sticky="ew", **pad)
 
     def _set(self, key, val):
         if self.cfg[key] != val:
@@ -373,10 +564,33 @@ class App:
             self.cfg[key] = res[1]
             if key == "color":
                 self.autovar.set(False)
+            elif key == "letters":
+                self.letvar.set(False)
             self._apply()
 
     def _auto(self):
         self.cfg["color"] = "" if self.autovar.get() else (self.cfg["color"] or "#e6e6e6")
+        self._apply()
+
+    def _autoletters(self):
+        self.cfg["letters"] = "" if self.letvar.get() else (
+            self.cfg["letters"] or "#e6e6e6")
+        self._apply()
+
+    def _setq(self, key, val):  # setting that needs no rebuild
+        self.cfg[key] = val
+        self._save()
+
+    def _sound(self):
+        self._setq("sound", self.sndvar.get())
+
+    def _confirm(self):
+        self.cfg["confirm"] = self.confvar.get()
+        self._save()
+
+    def _reset_icons(self):
+        for n in ("cpu", "gpu", "ram"):
+            self.cfg["icon_" + n] = ""
         self._apply()
 
     def _reset(self):
@@ -398,22 +612,55 @@ class App:
 
     def _refresh(self):
         fixed = self.cfg["color"]
+        hot = []
         for key, lb in self.lbl.items():
             v = self.data.get(key)
             temp = key.endswith("t")
             if v is None:
                 lb.config(text="--", fg=fixed or GRAY)
+                self._tcolor(key, fixed or GRAY)
+                continue
+            lb.config(text=f"{v:.0f}°" if temp else f"{v:.0f}%")
+            if temp:
+                crit = self.cfg["crit_" + key[:3].lower()]
+                if v >= crit:  # critical temperature: always red
+                    col = RED
+                    hot.append(key)
+                else:
+                    col = fixed or level_color(v, crit - 15, crit)
+                lb.config(fg=col)
+                self._tcolor(key, col)
             else:
-                lb.config(text=f"{v:.0f}°" if temp else f"{v:.0f}%",
-                          fg=fixed or level_color(v, 70 if temp else 60,
-                                                  85))
+                lb.config(fg=fixed or level_color(v, 60, 85))
+        self._alarm(hot)
         self.root.after(500, self._refresh)
 
+    def _tcolor(self, key, col):
+        if key.endswith("t") and key[:3] in self.thermo:
+            self.thermo[key[:3]].set_color(col)
+
+    def _alarm(self, hot):
+        """Beep while a temperature is critical (never for load)."""
+        if not hot or not self.cfg["sound"] or winsound is None:
+            self._last_beep = 0
+            return
+        now = time.time()
+        if now - self._last_beep >= 10:
+            self._last_beep = now
+            threading.Thread(target=self._beep, daemon=True).start()
+
+    @staticmethod
+    def _beep():
+        try:
+            for _ in range(3):
+                winsound.Beep(1200, 250)
+                time.sleep(0.1)
+        except Exception:
+            pass
+
     def _spin(self):
-        for name, fan in self.fans.items():
-            load = self.data.get(name + "l") or 0
-            self.angle[name] = (self.angle[name] + 3 + load * 0.3) % 360
-            fan.draw(self.angle[name])
+        for name, icon in self.icons.items():
+            icon.tick(self.data.get(name + "l"))
         self.root.after(40, self._spin)
 
     def _keep_on_top(self):
