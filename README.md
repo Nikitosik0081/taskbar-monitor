@@ -1,5 +1,5 @@
 # Taskbar Monitor
-<img width="742" height="49" alt="Снимок экрана 2026-12-11 214655" src="https://github.com/user-attachments/assets/2c6c744a-00d3-41b5-9c63-5231820dadb5" />
+<img width="754" height="40" alt="Снимок экрана 2026-12-12 122717" src="https://github.com/user-attachments/assets/da13524a-329a-49e0-8dd6-846944631c4a" />
 [English](#english) | [Русский](#русский)
 
 ---
@@ -10,7 +10,8 @@ A small always-on-top bar for Windows that shows:
 - CPU load and temperature
 - GPU load and temperature (NVIDIA)
 - RAM load
-- spinning fan icons next to CPU and GPU (faster at higher load)
+- animated icons: the CPU chip, the GPU fan and the RAM stick react to load
+- a thermometer icon next to each temperature
 - reboot and shutdown buttons
 
 Temperatures turn red at a critical value and a sound alert plays (temperature only, not load).
@@ -18,7 +19,7 @@ Temperatures turn red at a critical value and a sound alert plays (temperature o
 ### Settings
 Right click on the bar, then Settings:
 - size and transparency
-- colors of background, digits, letters and buttons
+- colors of background, digits, letters, buttons and each icon separately
 - critical temperature for CPU and GPU
 - sound and confirmation before reboot/shutdown
 
@@ -56,7 +57,8 @@ Creates a Task Scheduler task that starts the bar at logon with admin rights. Th
 - загрузку и температуру процессора (CPU)
 - загрузку и температуру видеокарты (GPU, NVIDIA)
 - загрузку оперативной памяти (RAM)
-- маленькие вращающиеся вентиляторы у CPU и GPU (чем выше нагрузка, тем быстрее крутятся)
+- анимированные значки: процессор, вентилятор видеокарты и планка памяти реагируют на нагрузку
+- значок градусника рядом с каждой температурой
 - кнопки перезагрузки и выключения компьютера
 
 При критической температуре цифры краснеют и звучит сигнал (только по температуре, не по нагрузке).
@@ -64,7 +66,7 @@ Creates a Task Scheduler task that starts the bar at logon with admin rights. Th
 ### Настройки
 Правая кнопка мыши по полосе, пункт «Настройки»:
 - размер и прозрачность
-- цвет фона, цифр, букв и кнопок
+- цвет фона, цифр, букв, кнопок и каждого значка отдельно
 - критическая температура для CPU и GPU
 - звук и подтверждение перед перезагрузкой/выключением
 
